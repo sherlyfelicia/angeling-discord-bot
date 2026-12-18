@@ -1,0 +1,356 @@
+import os
+import sqlite3
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+
+import discord
+from discord import app_commands
+from discord.ext import commands
+from dotenv import load_dotenv
+
+load_dotenv()
+
+TOKEN = os.getenv("DISCORD_TOKEN")
+RATE_PER_HOUR = int(os.getenv("RATE_PER_HOUR", "5000"))
+TIMEZONE_NAME = os.getenv("TIMEZONE", "Asia/Jakarta")
+ATTENDANCE_CHANNEL_ID = int(os.getenv("ATTENDANCE_CHANNEL_ID", "0"))
+ALLOWED_USER_ID = int(os.getenv("ALLOWED_USER_ID", "0"))
+DB_PATH = os.getenv("DB_PATH", "attendance.db")
+
+TZ = ZoneInfo(TIMEZONE_NAME)
+
+
+def connect_db():
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def init_db():
+    with connect_db() as conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS work_sessions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id TEXT NOT NULL,
+                started_at TEXT NOT NULL,
+                ended_at TEXT,
+                duration_seconds INTEGER,
+                earnings INTEGER
+            )
+        """)
+        # Safe migration: add the new per-person fields without deleting old records.
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(work_sessions)")}
+        if "people_count" not in columns:
+            conn.execute("ALTER TABLE work_sessions ADD COLUMN people_count INTEGER NOT NULL DEFAULT 1")
+        if "rate_per_person_hour" not in columns:
+            conn.execute(f"ALTER TABLE work_sessions ADD COLUMN rate_per_person_hour INTEGER NOT NULL DEFAULT {RATE_PER_HOUR}")
+
+
+def now_local():
+    return datetime.now(TZ)
+
+
+def format_duration(seconds):
+    hours, remainder = divmod(int(seconds), 3600)
+    minutes = remainder // 60
+    return f"{hours}h {minutes}m"
+
+
+def calculate_earnings(seconds, people_count=1, rate=None):
+    # Rp5,000 per person per hour by default; round to the nearest rupiah.
+    hourly_rate = RATE_PER_HOUR if rate is None else rate
+    return round((seconds / 3600) * people_count * hourly_rate)
+
+
+def money(amount):
+    return f"Rp{amount:,.0f}".replace(",", ".")
+
+
+def command_allowed(interaction: discord.Interaction) -> bool:
+    if ALLOWED_USER_ID and interaction.user.id != ALLOWED_USER_ID:
+        return False
+    if ATTENDANCE_CHANNEL_ID and interaction.channel_id != ATTENDANCE_CHANNEL_ID:
+        return False
+    return True
+
+
+async def check_access(interaction: discord.Interaction) -> bool:
+    if not command_allowed(interaction):
+        await interaction.response.send_message(
+            "You are not allowed to use this command here.", ephemeral=True
+        )
+        return False
+    return True
+
+
+intents = discord.Intents.default()
+bot = commands.Bot(command_prefix="!", intents=intents)
+
+
+@bot.event
+async def on_ready():
+    init_db()
+    try:
+        synced = await bot.tree.sync()
+        print(f"Logged in as {bot.user}. Synced {len(synced)} slash commands.")
+    except Exception as exc:
+        print(f"Command sync failed: {exc}")
+
+
+@bot.tree.command(name="start", description="Check in and start your work timer.")
+async def start(interaction: discord.Interaction, people: app_commands.Range[int, 1, 100] = 1):
+    if not await check_access(interaction):
+        return
+
+    user_id = str(interaction.user.id)
+    started = now_local()
+
+    with connect_db() as conn:
+        active = conn.execute(
+            "SELECT id FROM work_sessions WHERE user_id = ? AND ended_at IS NULL",
+            (user_id,),
+        ).fetchone()
+
+        if active:
+            await interaction.response.send_message(
+                "You're already checked in. Use `/end` when you finish.",
+                ephemeral=True,
+            )
+            return
+
+        conn.execute(
+            """INSERT INTO work_sessions
+               (user_id, started_at, people_count, rate_per_person_hour)
+               VALUES (?, ?, ?, ?)""",
+            (user_id, started.isoformat(), people, RATE_PER_HOUR),
+        )
+
+    await interaction.response.send_message(
+        f"🟢 **Checked in!**\nStart time: **{started:%d %b %Y, %H:%M} WIB**\n"
+        f"People: **{people}**\nRate: **{money(RATE_PER_HOUR)} per person/hour**\n"
+        "Use `/end` when you're finished.",
+    )
+
+
+@bot.tree.command(name="end", description="Check out and calculate your earnings.")
+async def end(interaction: discord.Interaction):
+    if not await check_access(interaction):
+        return
+
+    user_id = str(interaction.user.id)
+    ended = now_local()
+
+    with connect_db() as conn:
+        active = conn.execute(
+            """SELECT id, started_at, people_count, rate_per_person_hour FROM work_sessions
+               WHERE user_id = ? AND ended_at IS NULL
+               ORDER BY id DESC LIMIT 1""",
+            (user_id,),
+        ).fetchone()
+
+        if not active:
+            await interaction.response.send_message(
+                "You aren't checked in right now. Use `/start` first.",
+                ephemeral=True,
+            )
+            return
+
+        started = datetime.fromisoformat(active["started_at"])
+        seconds = max(0, int((ended - started).total_seconds()))
+        people = active["people_count"] or 1
+        rate = active["rate_per_person_hour"] or RATE_PER_HOUR
+        earnings = calculate_earnings(seconds, people, rate)
+
+        conn.execute(
+            """UPDATE work_sessions
+               SET ended_at = ?, duration_seconds = ?, earnings = ?
+               WHERE id = ?""",
+            (ended.isoformat(), seconds, earnings, active["id"]),
+        )
+
+    await interaction.response.send_message(
+        f"🔴 **Checked out!**\n"
+        f"Start: **{started:%d %b %Y, %H:%M} WIB**\n"
+        f"End: **{ended:%d %b %Y, %H:%M} WIB**\n"
+        f"Working time: **{format_duration(seconds)}**\n"
+        f"People: **{people}**\n"
+        f"Rate: **{money(rate)} per person/hour**\n"
+        f"**Earnings: {money(earnings)}**"
+    )
+
+
+@bot.tree.command(name="manual", description="Record a work session you already completed.")
+@app_commands.describe(date="Date in YYYY-MM-DD format", start_time="Start time in 24-hour HH:MM format", end_time="End time in 24-hour HH:MM format", people="Number of people worked for")
+async def manual(interaction: discord.Interaction, date: str, start_time: str, end_time: str, people: app_commands.Range[int, 1, 100]):
+    if not await check_access(interaction):
+        return
+    try:
+        started = datetime.strptime(f"{date} {start_time}", "%Y-%m-%d %H:%M").replace(tzinfo=TZ)
+        ended = datetime.strptime(f"{date} {end_time}", "%Y-%m-%d %H:%M").replace(tzinfo=TZ)
+        if ended <= started:
+            raise ValueError("End time must be later than start time on the same date.")
+    except ValueError as exc:
+        await interaction.response.send_message(
+            f"Invalid date/time: {exc}\nUse date YYYY-MM-DD and times HH:MM (24-hour).",
+            ephemeral=True,
+        )
+        return
+    seconds = int((ended - started).total_seconds())
+    earnings = calculate_earnings(seconds, people, RATE_PER_HOUR)
+    with connect_db() as conn:
+        conn.execute(
+            """INSERT INTO work_sessions
+               (user_id, started_at, ended_at, duration_seconds, earnings, people_count, rate_per_person_hour)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (str(interaction.user.id), started.isoformat(), ended.isoformat(), seconds, earnings, people, RATE_PER_HOUR),
+        )
+    await interaction.response.send_message(
+        f"📝 **Past work session recorded!**\nDate: **{started:%d %b %Y}**\n"
+        f"Time: **{start_time}–{end_time} WIB**\nDuration: **{format_duration(seconds)}**\n"
+        f"People: **{people}**\nRate: **{money(RATE_PER_HOUR)} per person/hour**\n"
+        f"**Earnings: {money(earnings)}**"
+    )
+
+
+@bot.tree.command(name="status", description="Check whether you're currently working.")
+async def status(interaction: discord.Interaction):
+    if not await check_access(interaction):
+        return
+
+    with connect_db() as conn:
+        active = conn.execute(
+            """SELECT started_at, people_count, rate_per_person_hour FROM work_sessions
+               WHERE user_id = ? AND ended_at IS NULL
+               ORDER BY id DESC LIMIT 1""",
+            (str(interaction.user.id),),
+        ).fetchone()
+
+    if not active:
+        await interaction.response.send_message("⚪ You're currently **checked out**.")
+        return
+
+    started = datetime.fromisoformat(active["started_at"])
+    elapsed = int((now_local() - started).total_seconds())
+    await interaction.response.send_message(
+        f"🟢 You're **checked in** since **{started:%H:%M WIB}**.\n"
+        f"Elapsed time: **{format_duration(elapsed)}**\n"
+        f"People: **{active['people_count'] or 1}**\n"
+        f"Estimated earnings so far: **{money(calculate_earnings(elapsed, active['people_count'] or 1, active['rate_per_person_hour'] or RATE_PER_HOUR))}**"
+    )
+
+
+@bot.tree.command(name="today", description="See today's total hours and earnings.")
+async def today(interaction: discord.Interaction):
+    if not await check_access(interaction):
+        return
+
+    start_of_day = now_local().replace(hour=0, minute=0, second=0, microsecond=0)
+    end_of_day = start_of_day + timedelta(days=1)
+
+    with connect_db() as conn:
+        rows = conn.execute(
+            """SELECT started_at, ended_at, duration_seconds, earnings, people_count, rate_per_person_hour
+               FROM work_sessions
+               WHERE user_id = ? AND started_at >= ? AND started_at < ?
+               ORDER BY started_at""",
+            (str(interaction.user.id), start_of_day.isoformat(), end_of_day.isoformat()),
+        ).fetchall()
+
+    total_seconds = sum(
+        row["duration_seconds"] or
+        max(0, int((now_local() - datetime.fromisoformat(row["started_at"])).total_seconds()))
+        for row in rows
+    )
+    total_earnings = sum(
+        row["earnings"] if row["earnings"] is not None
+        else calculate_earnings(
+            max(0, int((now_local() - datetime.fromisoformat(row["started_at"])).total_seconds())),
+            row["people_count"] or 1, row["rate_per_person_hour"] or RATE_PER_HOUR
+        )
+        for row in rows
+    )
+
+    await interaction.response.send_message(
+        f"📅 **Today's summary ({start_of_day:%d %b %Y})**\n"
+        f"Sessions: **{len(rows)}**\n"
+        f"Total time: **{format_duration(total_seconds)}**\n"
+        f"Total earnings: **{money(total_earnings)}**"
+    )
+
+
+@bot.tree.command(name="summary", description="See this month's total hours and earnings.")
+async def summary(interaction: discord.Interaction):
+    if not await check_access(interaction):
+        return
+
+    now = now_local()
+    month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+
+    with connect_db() as conn:
+        rows = conn.execute(
+            """SELECT started_at, duration_seconds, earnings, people_count, rate_per_person_hour
+               FROM work_sessions
+               WHERE user_id = ? AND started_at >= ?
+               ORDER BY started_at""",
+            (str(interaction.user.id), month_start.isoformat()),
+        ).fetchall()
+
+    total_seconds = 0
+    total_earnings = 0
+    for row in rows:
+        if row["duration_seconds"] is not None:
+            total_seconds += row["duration_seconds"]
+            total_earnings += row["earnings"] or 0
+        else:
+            elapsed = max(0, int((now - datetime.fromisoformat(row["started_at"])).total_seconds()))
+            total_seconds += elapsed
+            total_earnings += calculate_earnings(elapsed, row["people_count"] or 1, row["rate_per_person_hour"] or RATE_PER_HOUR)
+
+    await interaction.response.send_message(
+        f"📊 **Monthly summary ({now:%B %Y})**\n"
+        f"Sessions: **{len(rows)}**\n"
+        f"Total time: **{format_duration(total_seconds)}**\n"
+        f"Total earnings: **{money(total_earnings)}**"
+    )
+
+
+@bot.tree.command(name="history", description="Show your 10 most recent work sessions.")
+async def history(interaction: discord.Interaction):
+    if not await check_access(interaction):
+        return
+
+    with connect_db() as conn:
+        rows = conn.execute(
+            """SELECT started_at, ended_at, duration_seconds, earnings, people_count, rate_per_person_hour
+               FROM work_sessions WHERE user_id = ?
+               ORDER BY id DESC LIMIT 10""",
+            (str(interaction.user.id),),
+        ).fetchall()
+
+    if not rows:
+        await interaction.response.send_message("No work sessions recorded yet.")
+        return
+
+    lines = []
+    for row in rows:
+        started = datetime.fromisoformat(row["started_at"])
+        if row["ended_at"] is None:
+            elapsed = max(0, int((now_local() - started).total_seconds()))
+            lines.append(
+                f"• {started:%d %b, %H:%M} — **IN PROGRESS** "
+                f"({format_duration(elapsed)}, {row['people_count'] or 1} people, ~{money(calculate_earnings(elapsed, row['people_count'] or 1, row['rate_per_person_hour'] or RATE_PER_HOUR))})"
+            )
+        else:
+            ended = datetime.fromisoformat(row["ended_at"])
+            lines.append(
+                f"• {started:%d %b, %H:%M}–{ended:%H:%M} — "
+                f"{format_duration(row['duration_seconds'])}, {row['people_count'] or 1} people, {money(row['earnings'])}"
+            )
+
+    await interaction.response.send_message("🗂️ **Recent work sessions**\n" + "\n".join(lines))
+
+
+if not TOKEN:
+    raise RuntimeError("DISCORD_TOKEN is missing. Add it to your .env file.")
+
+bot.run(TOKEN)
