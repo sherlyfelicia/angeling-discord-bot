@@ -237,8 +237,9 @@ async def edit(
         )
         return
 
-    with connect_db() as conn:
-     rows = conn.execute(
+    
+with connect_db() as conn:
+    rows = conn.execute(
         """SELECT id, duration_seconds, ended_at
            FROM work_sessions
            WHERE user_id = ?
@@ -250,29 +251,29 @@ async def edit(
         )
     ).fetchall()
 
+    if len(rows) == 0:
+        await interaction.response.send_message(
+            "I couldn't find that work session.",
+            ephemeral=True
+        )
+        return
 
+    if len(rows) > 1:
+        await interaction.response.send_message(
+            "More than one session matches. Please contact support before editing.",
+            ephemeral=True
+        )
+        return
 
-        if len(rows) == 0:
-            await interaction.response.send_message(
-                "I couldn't find that work session.",
-                ephemeral=True
-            )
-            return
+    session = rows[0]
 
-        if len(rows) > 1:
-            await interaction.response.send_message(
-                "More than one session matches. Please contact support before editing.",
-                ephemeral=True
-            )
-            return
+    if session["ended_at"] is None or session["duration_seconds"] is None:
+        await interaction.response.send_message(
+            "You can only edit completed work sessions.",
+            ephemeral=True
+        )
+        return
 
-        session = rows[0]
-
-        if session["ended_at"] is None or session["duration_seconds"] is None:
-            await interaction.response.send_message(
-                "You can only edit completed work sessions.",
-                ephemeral=True
-            )
             return
 
         earnings = calculate_earnings(
