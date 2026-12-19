@@ -239,15 +239,17 @@ async def edit(
 
     with connect_db() as conn:
      rows = conn.execute(
-    """SELECT id, duration_seconds, ended_at
-       FROM work_sessions
-       WHERE user_id = ? AND started_at LIKE ?
-       ORDER BY id DESC""",
-    (
-        str(interaction.user.id),
-        f"{date}T{start_time}:%"
-    )
-).fetchall()
+        """SELECT id, duration_seconds, ended_at
+           FROM work_sessions
+           WHERE user_id = ?
+           AND substr(replace(started_at, 'T', ' '), 1, 16) = ?
+           ORDER BY id DESC""",
+        (
+            str(interaction.user.id),
+            f"{date} {start_time}"
+        )
+    ).fetchall()
+
 
 
         if len(rows) == 0:
