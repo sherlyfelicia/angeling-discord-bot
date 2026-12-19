@@ -212,6 +212,7 @@ async def manual(interaction: discord.Interaction, date: str, start_time: str, e
     )
 
 
+
 @bot.tree.command(name="edit", description="Correct an existing work session.")
 @app_commands.describe(
     date="Session date in YYYY-MM-DD format",
@@ -227,53 +228,52 @@ async def edit(
     if not await check_access(interaction):
         return
 
+    await interaction.response.defer(ephemeral=True)
+
     try:
         datetime.strptime(date, "%Y-%m-%d")
         datetime.strptime(start_time, "%H:%M")
     except ValueError:
-        await interaction.response.send_message(
+        await interaction.followup.send(
             "Invalid date or time. Use YYYY-MM-DD and HH:MM.",
             ephemeral=True
         )
         return
 
-    
-with connect_db() as conn:
-    rows = conn.execute(
-        """SELECT id, duration_seconds, ended_at
-           FROM work_sessions
-           WHERE user_id = ?
-           AND substr(replace(started_at, 'T', ' '), 1, 16) = ?
-           ORDER BY id DESC""",
-        (
-            str(interaction.user.id),
-            f"{date} {start_time}"
-        )
-    ).fetchall()
+    with connect_db() as conn:
+        rows = conn.execute(
+            """SELECT id, duration_seconds, ended_at
+               FROM work_sessions
+               WHERE user_id = ?
+               AND substr(replace(started_at, 'T', ' '), 1, 16) = ?
+               ORDER BY id DESC""",
+            (
+                str(interaction.user.id),
+                f"{date} {start_time}"
+            )
+        ).fetchall()
 
-    if len(rows) == 0:
-        await interaction.response.send_message(
-            "I couldn't find that work session.",
-            ephemeral=True
-        )
-        return
+        if len(rows) == 0:
+            await interaction.followup.send(
+                "I couldn't find that work session.",
+                ephemeral=True
+            )
+            return
 
-    if len(rows) > 1:
-        await interaction.response.send_message(
-            "More than one session matches. Please contact support before editing.",
-            ephemeral=True
-        )
-        return
+        if len(rows) > 1:
+            await interaction.followup.send(
+                "More than one session matches. Please contact support before editing.",
+                ephemeral=True
+            )
+            return
 
-    session = rows[0]
+        session = rows[0]
 
-    if session["ended_at"] is None or session["duration_seconds"] is None:
-        await interaction.response.send_message(
-            "You can only edit completed work sessions.",
-            ephemeral=True
-        )
-        return
-
+        if session["ended_at"] is None or session["duration_seconds"] is None:
+            await interaction.followup.send(
+                "You can only edit completed work sessions.",
+                ephemeral=True
+            )
             return
 
         earnings = calculate_earnings(
@@ -296,6 +296,17 @@ with connect_db() as conn:
                 str(interaction.user.id)
             )
         )
+
+    await interaction.followup.send(
+        f"Work session successfully updated!\n"
+        f"Date: **{date}**\n"
+        f"Start time: **{start_time}**\n"
+        f"People: **{people}**\n"
+        f"Duration: **{session['duration_seconds'] // 3600}h "
+        f"{(session['duration_seconds'] % 3600) // 60}m**\n"
+        f"Updated earnings: **Rp{earnings:,.0f}**",
+        ephemeral=True
+    )
 
     await interaction.response.send_message(
         f"✅ **Work session updated!**\n"
