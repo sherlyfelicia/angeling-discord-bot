@@ -212,6 +212,95 @@ async def manual(interaction: discord.Interaction, date: str, start_time: str, e
     )
 
 
+@bot.tree.command(name="edit", description="Correct an existing work session.")
+@app_commands.describe(
+    date="Session date in YYYY-MM-DD format",
+    start_time="Original starting time in HH:MM format",
+    people="Correct number of people"
+)
+async def edit(
+    interaction: discord.Interaction,
+    date: str,
+    start_time: str,
+    people: app_commands.Range[int, 1, 100]
+):
+    if not await check_access(interaction):
+        return
+
+    try:
+        datetime.strptime(date, "%Y-%m-%d")
+        datetime.strptime(start_time, "%H:%M")
+    except ValueError:
+        await interaction.response.send_message(
+            "Invalid date or time. Use YYYY-MM-DD and HH:MM.",
+            ephemeral=True
+        )
+        return
+
+    with connect_db() as conn:
+        rows = conn.execute(
+            """SELECT id, duration_seconds, ended_at
+               FROM work_sessions
+               WHERE user_id = ? AND started_at LIKE ?
+               ORDER BY id DESC""",
+            (
+                str(interaction.user.id),
+                f"{date}T{start_time}:%"
+            )
+        ).fetchall()
+
+        if len(rows) == 0:
+            await interaction.response.send_message(
+                "I couldn't find that work session.",
+                ephemeral=True
+            )
+            return
+
+        if len(rows) > 1:
+            await interaction.response.send_message(
+                "More than one session matches. Please contact support before editing.",
+                ephemeral=True
+            )
+            return
+
+        session = rows[0]
+
+        if session["ended_at"] is None or session["duration_seconds"] is None:
+            await interaction.response.send_message(
+                "You can only edit completed work sessions.",
+                ephemeral=True
+            )
+            return
+
+        earnings = calculate_earnings(
+            session["duration_seconds"],
+            people,
+            RATE_PER_HOUR
+        )
+
+        conn.execute(
+            """UPDATE work_sessions
+               SET people_count = ?,
+                   rate_per_person_hour = ?,
+                   earnings = ?
+               WHERE id = ? AND user_id = ?""",
+            (
+                people,
+                RATE_PER_HOUR,
+                earnings,
+                session["id"],
+                str(interaction.user.id)
+            )
+        )
+
+    await interaction.response.send_message(
+        f"✅ **Work session updated!**\n"
+        f"Date: **{date}**\n"
+        f"Start time: **{start_time}**\n"
+        f"People: **{people}**\n"
+        f"Earnings: **{money(earnings)}**"
+    )
+
 @bot.tree.command(name="status", description="Check whether you're currently working.")
 async def status(interaction: discord.Interaction):
     if not await check_access(interaction):
