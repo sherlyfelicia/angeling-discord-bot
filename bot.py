@@ -44,6 +44,9 @@ def init_db():
             conn.execute("ALTER TABLE work_sessions ADD COLUMN people_count INTEGER NOT NULL DEFAULT 1")
         if "rate_per_person_hour" not in columns:
             conn.execute(f"ALTER TABLE work_sessions ADD COLUMN rate_per_person_hour INTEGER NOT NULL DEFAULT {RATE_PER_HOUR}")
+        # Periods belonging to the same shift share a group_id.
+        if "group_id" not in columns:
+            conn.execute("ALTER TABLE work_sessions ADD COLUMN group_id INTEGER")
 
 
 def now_local():
@@ -132,6 +135,86 @@ async def start(interaction: discord.Interaction, people: app_commands.Range[int
     )
 
 
+async def change_people(interaction: discord.Interaction, change: int):
+    """Close the current period and start a new one with the updated people count."""
+    if not await check_access(interaction):
+        return
+
+    user_id = str(interaction.user.id)
+    changed = now_local()
+
+    with connect_db() as conn:
+        active = conn.execute(
+            """SELECT id, group_id, started_at, people_count, rate_per_person_hour
+               FROM work_sessions
+               WHERE user_id = ? AND ended_at IS NULL
+               ORDER BY id DESC LIMIT 1""",
+            (user_id,),
+        ).fetchone()
+
+        if not active:
+            await interaction.response.send_message(
+                "You aren't checked in right now. Use `/start` first.",
+                ephemeral=True,
+            )
+            return
+
+        old_people = active["people_count"] or 1
+        new_people = old_people + change
+        if not 1 <= new_people <= 100:
+            await interaction.response.send_message(
+                f"People must stay between 1 and 100 (currently {old_people}). "
+                "If everyone has finished, use `/end`.",
+                ephemeral=True,
+            )
+            return
+
+        started = datetime.fromisoformat(active["started_at"])
+        rate = active["rate_per_person_hour"] or RATE_PER_HOUR
+
+        if f"{started:%Y-%m-%d %H:%M}" == f"{changed:%Y-%m-%d %H:%M}":
+            # Changed within the same minute: just correct the count, so /edit
+            # never sees two periods with the same start time.
+            conn.execute(
+                "UPDATE work_sessions SET people_count = ? WHERE id = ?",
+                (new_people, active["id"]),
+            )
+        else:
+            seconds = max(0, int((changed - started).total_seconds()))
+            conn.execute(
+                """UPDATE work_sessions
+                   SET ended_at = ?, duration_seconds = ?, earnings = ?
+                   WHERE id = ?""",
+                (changed.isoformat(), seconds,
+                 calculate_earnings(seconds, old_people, rate), active["id"]),
+            )
+            conn.execute(
+                """INSERT INTO work_sessions
+                   (user_id, started_at, people_count, rate_per_person_hour, group_id)
+                   VALUES (?, ?, ?, ?, ?)""",
+                (user_id, changed.isoformat(), new_people, rate,
+                 active["group_id"] or active["id"]),
+            )
+
+    await interaction.response.send_message(
+        f"👥 **People updated: {old_people} → {new_people}**\n"
+        f"Time: **{changed:%H:%M} WIB**\n"
+        "Your timer is still running. Use `/end` when everyone finishes."
+    )
+
+
+@bot.tree.command(name="add_people", description="Add people to your current session.")
+@app_commands.describe(people="How many people joined")
+async def add_people(interaction: discord.Interaction, people: app_commands.Range[int, 1, 100] = 1):
+    await change_people(interaction, people)
+
+
+@bot.tree.command(name="remove_people", description="Remove people who left your current session.")
+@app_commands.describe(people="How many people left")
+async def remove_people(interaction: discord.Interaction, people: app_commands.Range[int, 1, 100] = 1):
+    await change_people(interaction, -people)
+
+
 @bot.tree.command(name="end", description="Check out and calculate your earnings.")
 async def end(interaction: discord.Interaction):
     if not await check_access(interaction):
@@ -142,7 +225,7 @@ async def end(interaction: discord.Interaction):
 
     with connect_db() as conn:
         active = conn.execute(
-            """SELECT id, started_at, people_count, rate_per_person_hour FROM work_sessions
+            """SELECT id, group_id, started_at, people_count, rate_per_person_hour FROM work_sessions
                WHERE user_id = ? AND ended_at IS NULL
                ORDER BY id DESC LIMIT 1""",
             (user_id,),
@@ -167,6 +250,36 @@ async def end(interaction: discord.Interaction):
                WHERE id = ?""",
             (ended.isoformat(), seconds, earnings, active["id"]),
         )
+
+        group_id = active["group_id"] or active["id"]
+        periods = conn.execute(
+            """SELECT started_at, ended_at, duration_seconds, earnings, people_count, rate_per_person_hour
+               FROM work_sessions
+               WHERE user_id = ? AND (id = ? OR group_id = ?)
+               ORDER BY id""",
+            (user_id, group_id, group_id),
+        ).fetchall()
+
+    if len(periods) > 1:
+        lines = []
+        for p in periods:
+            p_start = datetime.fromisoformat(p["started_at"])
+            p_end = datetime.fromisoformat(p["ended_at"])
+            lines.append(
+                f"• {p_start:%H:%M}–{p_end:%H:%M} — {p['people_count']} people × "
+                f"{format_duration(p['duration_seconds'])} × {money(p['rate_per_person_hour'])} "
+                f"= **{money(p['earnings'])}**"
+            )
+        first = datetime.fromisoformat(periods[0]["started_at"])
+        await interaction.response.send_message(
+            f"🔴 **Checked out!**\n"
+            f"Start: **{first:%d %b %Y, %H:%M} WIB**\n"
+            f"End: **{ended:%d %b %Y, %H:%M} WIB**\n"
+            f"Working time: **{format_duration(sum(p['duration_seconds'] for p in periods))}**\n"
+            + "\n".join(lines)
+            + f"\n**Total earnings: {money(sum(p['earnings'] for p in periods))}**"
+        )
+        return
 
     await interaction.response.send_message(
         f"🔴 **Checked out!**\n"
@@ -308,14 +421,6 @@ async def edit(
         ephemeral=True
     )
 
-    await interaction.response.send_message(
-        f"✅ **Work session updated!**\n"
-        f"Date: **{date}**\n"
-        f"Start time: **{start_time}**\n"
-        f"People: **{people}**\n"
-        f"Earnings: **{money(earnings)}**"
-    )
-
 @bot.tree.command(name="status", description="Check whether you're currently working.")
 async def status(interaction: discord.Interaction):
     if not await check_access(interaction):
@@ -353,7 +458,7 @@ async def today(interaction: discord.Interaction):
 
     with connect_db() as conn:
         rows = conn.execute(
-            """SELECT started_at, ended_at, duration_seconds, earnings, people_count, rate_per_person_hour
+            """SELECT started_at, ended_at, duration_seconds, earnings, people_count, rate_per_person_hour, id, group_id
                FROM work_sessions
                WHERE user_id = ? AND started_at >= ? AND started_at < ?
                ORDER BY started_at""",
@@ -376,7 +481,7 @@ async def today(interaction: discord.Interaction):
 
     await interaction.response.send_message(
         f"📅 **Today's summary ({start_of_day:%d %b %Y})**\n"
-        f"Sessions: **{len(rows)}**\n"
+        f"Sessions: **{len({row['group_id'] or row['id'] for row in rows})}**\n"
         f"Total time: **{format_duration(total_seconds)}**\n"
         f"Total earnings: **{money(total_earnings)}**"
     )
@@ -392,7 +497,7 @@ async def summary(interaction: discord.Interaction):
 
     with connect_db() as conn:
         rows = conn.execute(
-            """SELECT started_at, duration_seconds, earnings, people_count, rate_per_person_hour
+            """SELECT started_at, duration_seconds, earnings, people_count, rate_per_person_hour, id, group_id
                FROM work_sessions
                WHERE user_id = ? AND started_at >= ?
                ORDER BY started_at""",
@@ -412,7 +517,7 @@ async def summary(interaction: discord.Interaction):
 
     await interaction.response.send_message(
         f"📊 **Monthly summary ({now:%B %Y})**\n"
-        f"Sessions: **{len(rows)}**\n"
+        f"Sessions: **{len({row['group_id'] or row['id'] for row in rows})}**\n"
         f"Total time: **{format_duration(total_seconds)}**\n"
         f"Total earnings: **{money(total_earnings)}**"
     )
