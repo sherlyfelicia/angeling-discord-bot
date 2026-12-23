@@ -421,6 +421,77 @@ async def edit(
         ephemeral=True
     )
 
+@bot.tree.command(name="edit_start", description="Correct the check-in time of your current session.")
+@app_commands.describe(new_time="Actual check-in time in 24-hour HH:MM format")
+async def edit_start(interaction: discord.Interaction, new_time: str):
+    if not await check_access(interaction):
+        return
+
+    user_id = str(interaction.user.id)
+
+    async def reply(message):
+        await interaction.response.send_message(message, ephemeral=True)
+
+    try:
+        clock = datetime.strptime(new_time, "%H:%M")
+    except ValueError:
+        await reply("Invalid time. Use 24-hour HH:MM, for example 09:00.")
+        return
+
+    with connect_db() as conn:
+        active = conn.execute(
+            """SELECT id, group_id FROM work_sessions
+               WHERE user_id = ? AND ended_at IS NULL
+               ORDER BY id DESC LIMIT 1""",
+            (user_id,),
+        ).fetchone()
+
+        if not active:
+            await reply("You aren't checked in right now. Check `/history` for your sessions.")
+            return
+
+        # The check-in time belongs to the first period of the shift.
+        group_id = active["group_id"] or active["id"]
+        first = conn.execute(
+            """SELECT id, started_at, ended_at, people_count, rate_per_person_hour
+               FROM work_sessions
+               WHERE user_id = ? AND (id = ? OR group_id = ?)
+               ORDER BY id LIMIT 1""",
+            (user_id, group_id, group_id),
+        ).fetchone()
+
+        old = datetime.fromisoformat(first["started_at"])
+        new = old.replace(hour=clock.hour, minute=clock.minute, second=0, microsecond=0)
+
+        if new > now_local():
+            await reply("The check-in time can't be in the future.")
+            return
+
+        if first["ended_at"] is None:
+            conn.execute(
+                "UPDATE work_sessions SET started_at = ? WHERE id = ?",
+                (new.isoformat(), first["id"]),
+            )
+        else:
+            ended = datetime.fromisoformat(first["ended_at"])
+            if new >= ended:
+                await reply(f"The check-in time must be before {ended:%H:%M}, when the people count changed.")
+                return
+            seconds = int((ended - new).total_seconds())
+            earnings = calculate_earnings(
+                seconds, first["people_count"] or 1,
+                first["rate_per_person_hour"] or RATE_PER_HOUR,
+            )
+            conn.execute(
+                """UPDATE work_sessions
+                   SET started_at = ?, duration_seconds = ?, earnings = ?
+                   WHERE id = ?""",
+                (new.isoformat(), seconds, earnings, first["id"]),
+            )
+
+    await reply(f"✅ Check-in time changed from **{old:%H:%M}** to **{new:%H:%M} WIB**. You're still checked in.")
+
+
 @bot.tree.command(name="status", description="Check whether you're currently working.")
 async def status(interaction: discord.Interaction):
     if not await check_access(interaction):
